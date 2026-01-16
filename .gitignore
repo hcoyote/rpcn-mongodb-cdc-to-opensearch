@@ -1,0 +1,6 @@
+# Environment variables with secrets
+.env
+
+# DLQ output files (for testing)
+*_dlq.txt
+json_error_dlq.txt

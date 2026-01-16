@@ -1,0 +1,266 @@
+# Pipeline 2: Redpanda to OpenSearch with DLQ
+# Consumes CDC events from Redpanda and writes to OpenSearch
+# Includes comprehensive error handling with dead letter queue
+
+# --- Input Configuration ---
+input:
+  redpanda:
+    # Redpanda connection
+    seed_brokers: ["${REDPANDA_BROKERS}"]
+    topics: ["${REDPANDA_CDC_TOPIC}"]
+
+    # Consumer group for offset management
+    consumer_group: "${CONSUMER_GROUP:opensearch-consumer}"
+
+    # SASL authentication (if needed)
+    sasl:
+      - mechanism: "${REDPANDA_SASL_MECHANISM:SCRAM-SHA-256}"
+        username: "${REDPANDA_USERNAME}"
+        password: "${REDPANDA_PASSWORD}"
+
+    # Consumer configuration
+    auto_replay_nacks: true  # Retry failed messages
+
+# --- Processing Pipeline ---
+pipeline:
+  processors:
+    # Parse JSON message
+    - label: parse_json
+      mapping: |
+        # Try to parse the message as JSON
+        let parsed = content().string().parse_json().catch(null)
+
+        if $parsed == null {
+          meta processing_error = true
+          meta error_type = "json_parse_error"
+          meta error_text = "Failed to parse JSON: " + error()
+          meta origin_value = content().string()
+        } else {
+          root = $parsed
+          meta processing_error = false
+        }
+
+    # Log parsing errors
+    - label: log_parse_errors
+      switch:
+        - check: "@processing_error && @error_type == \"json_parse_error\""
+          processors:
+            - log:
+                level: ERROR
+                message: "JSON parsing failed: ${!meta(\"error_text\")}"
+
+    # Validate required fields for OpenSearch
+    - label: validate_document
+      switch:
+        - check: "@processing_error == false"
+          processors:
+            - mapping: |
+                # Check for required fields
+                let has_operation = this.exists("operation")
+                let has_document = this.exists("after") || this.exists("fullDocument")
+
+                if !$has_operation {
+                  meta processing_error = true
+                  meta error_type = "validation_error"
+                  meta error_text = "Missing required field: operation"
+                  meta origin_value = content().string()
+                } else if $has_operation && this.operation != "delete" && !$has_document {
+                  meta processing_error = true
+                  meta error_type = "validation_error"
+                  meta error_text = "Missing document data for non-delete operation"
+                  meta origin_value = content().string()
+                } else {
+                  meta processing_error = false
+                }
+
+    # Log validation errors
+    - label: log_validation_errors
+      switch:
+        - check: "@processing_error && @error_type == \"validation_error\""
+          processors:
+            - log:
+                level: ERROR
+                message: "Document validation failed: ${!meta(\"error_text\")}"
+
+    # Transform for OpenSearch
+    - label: transform_for_opensearch
+      switch:
+        - check: "@processing_error == false"
+          processors:
+            - mapping: |
+                # Determine the document ID (use MongoDB _id)
+                let doc_id = this.documentKey._id.string().catch(
+                  this.after._id.string().catch(
+                    this.fullDocument._id.string().catch(uuid_v4())
+                  )
+                )
+                meta opensearch_id = $doc_id
+
+                # Determine operation type for OpenSearch
+                let op = this.operation.lowercase()
+                meta opensearch_action = if $op == "insert" || $op == "update" {
+                  "index"
+                } else if $op == "delete" {
+                  "delete"
+                } else {
+                  "index"
+                }
+
+                # Extract the document data (declare at top level)
+                let doc = this.after.or(this.fullDocument).or({})
+
+                # For delete operations, we only need the ID
+                root = if meta("opensearch_action") == "delete" {
+                  {}
+                } else {
+                  # Add CDC metadata to document
+                  $doc.merge({
+                    "_cdc_operation": this.operation,
+                    "_cdc_timestamp": this.metadata.timestamp.or(now()),
+                    "_cdc_source": this.metadata.source.or("mongodb"),
+                    "_cdc_database": this.metadata.database.or("${MONGODB_DATABASE}")
+                  })
+                }
+            - catch:
+                - mapping: |
+                    # Transformation failed
+                    meta processing_error = true
+                    meta error_type = "transformation_error"
+                    meta error_text = "Transformation failed: " + error()
+                    meta origin_value = content().string()
+
+    # Log transformation errors
+    - label: log_transformation_errors
+      switch:
+        - check: "@processing_error && @error_type == \"transformation_error\""
+          processors:
+            - log:
+                level: ERROR
+                message: "Transformation failed: ${!meta(\"error_text\")}"
+
+    # Track error counts
+    - label: track_error_count
+      switch:
+        - check: "@processing_error"
+          processors:
+            - branch:
+                processors:
+                  # Get current error count
+                  - cache:
+                      resource: error_cache
+                      operator: get
+                      key: total_error_count
+
+                  # Increment counter
+                  - mapping: |
+                      root.total_error_count = this.string().parse_json().catch(0) + 1
+
+                  # Store updated count
+                  - cache:
+                      resource: error_cache
+                      operator: set
+                      key: total_error_count
+                      value: ${!json("total_error_count")}
+
+    # Format error messages for DLQ
+    - label: format_dlq_message
+      switch:
+        - check: "@processing_error"
+          processors:
+            - mapping: |
+                root = {
+                  "error_type": meta("error_type"),
+                  "error_message": meta("error_text"),
+                  "original_message": meta("origin_value"),
+                  "timestamp": now(),
+                  "pipeline": "redpanda-to-opensearch",
+                  "retry_count": 0,
+                  "kafka_topic": meta("kafka_topic"),
+                  "kafka_partition": meta("kafka_partition"),
+                  "kafka_offset": meta("kafka_offset")
+                }
+
+# --- Output Configuration ---
+output:
+  switch:
+    cases:
+      # Valid documents go to OpenSearch
+      - check: "@processing_error == false"
+        output:
+          label: "opensearch"
+          fallback:
+            # Primary output: OpenSearch
+            - opensearch:
+                urls: ["${OPENSEARCH_URL}"]
+                index: "${OPENSEARCH_INDEX}"
+                id: "${!meta(\"opensearch_id\")}"
+                action: "${!meta(\"opensearch_action\")}"
+                max_in_flight: 10
+
+                # Authentication
+                basic_auth:
+                  enabled: true
+                  username: "${OPENSEARCH_USERNAME}"
+                  password: "${OPENSEARCH_PASSWORD}"
+
+                # TLS configuration
+                tls:
+                  enabled: ${OPENSEARCH_TLS_ENABLED:true}
+                  skip_cert_verify: ${OPENSEARCH_TLS_SKIP_VERIFY:false}
+
+                # Batching for performance
+                batching:
+                  count: 100
+                  period: "2s"
+                  byte_size: 5242880  # 5MB
+
+            # Fallback: If OpenSearch write fails, send to DLQ
+            - redpanda:
+                seed_brokers: ["${REDPANDA_BROKERS}"]
+                topic: "${REDPANDA_CDC_TOPIC}_opensearch_dlq"
+                key: "${!meta(\"opensearch_id\")}"
+
+                # SASL authentication
+                sasl:
+                  - mechanism: "${REDPANDA_SASL_MECHANISM:SCRAM-SHA-256}"
+                    username: "${REDPANDA_USERNAME}"
+                    password: "${REDPANDA_PASSWORD}"
+
+          # Wrap original message with error context for fallback
+          processors:
+            - catch:
+                - mapping: |
+                    # This runs only if OpenSearch write failed
+                    root = {
+                      "error_type": "opensearch_write_error",
+                      "error_message": error(),
+                      "original_document": content().string(),
+                      "opensearch_id": meta("opensearch_id"),
+                      "opensearch_action": meta("opensearch_action"),
+                      "timestamp": now(),
+                      "retry_count": 0
+                    }
+
+      # Processing errors go to DLQ
+      - check: "@processing_error == true"
+        output:
+          label: "processing_dlq"
+          redpanda:
+            seed_brokers: ["${REDPANDA_BROKERS}"]
+            topic: "${REDPANDA_CDC_TOPIC}_processing_dlq"
+            key: "${!uuid_v4()}"
+
+            # SASL authentication
+            sasl:
+              - mechanism: "${REDPANDA_SASL_MECHANISM:SCRAM-SHA-256}"
+                username: "${REDPANDA_USERNAME}"
+                password: "${REDPANDA_PASSWORD}"
+
+# --- Cache Resources ---
+cache_resources:
+  # Cache for error tracking
+  - label: error_cache
+    memory:
+      compaction_interval: '1h'
+      init_values:
+        total_error_count: 0

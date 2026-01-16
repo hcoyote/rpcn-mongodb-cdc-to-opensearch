@@ -1,0 +1,149 @@
+# Pipeline 1: MongoDB CDC to Redpanda
+# Captures MongoDB change events and publishes them to Redpanda topic
+# Includes error handling and validation
+
+# --- Input Configuration ---
+input:
+  mongodb_cdc:
+    # MongoDB connection URL
+    url: "${MONGODB_URL}"
+
+    # Authentication
+    username: "${MONGODB_USERNAME}"
+    password: "${MONGODB_PASSWORD}"
+
+    # Database and collections to watch
+    database: "${MONGODB_DATABASE}"
+    collections: ["${MONGODB_COLLECTIONS}"]
+
+    # CDC configuration
+    stream_snapshot: true  # Include initial snapshot
+    snapshot_parallelism: 4  # Parallel snapshot threads
+    read_batch_size: 1000  # Batch size for reading changes
+    read_max_wait: "5s"  # Max wait time for batch
+
+    # Checkpoint configuration (for resumability)
+    checkpoint_cache: "mongodb_checkpoint"
+    checkpoint_key: "${MONGODB_DATABASE}_checkpoint"
+    checkpoint_interval: "10s"
+    checkpoint_limit: 1000
+    auto_replay_nacks: true  # Retry failed messages
+
+# --- Processing Pipeline ---
+pipeline:
+  processors:
+    # Validate CDC event structure
+    - label: validate_cdc_event
+      mapping: |
+        # Validate required CDC fields exist
+        let has_operation = this.exists("operation") || this.exists("operationType")
+        let has_data = this.exists("after") || this.exists("fullDocument") || this.exists("documentKey")
+
+        if !$has_operation || !$has_data {
+          meta cdc_error = true
+          meta error_text = "Invalid CDC event: missing required fields"
+          meta origin_value = content().string()
+        } else {
+          meta cdc_error = false
+          # Normalize operation type
+          root = this
+          if this.exists("operationType") {
+            root.operation = this.operationType
+          }
+        }
+
+    # Log validation errors
+    - label: log_validation_errors
+      switch:
+        - check: "@cdc_error"
+          processors:
+            - log:
+                level: ERROR
+                message: "CDC validation failed: ${!meta(\"error_text\")}"
+
+    # Add metadata for tracing
+    - label: add_metadata
+      switch:
+        - check: "@cdc_error == false"
+          processors:
+            - mapping: |
+                # Enrich with metadata
+                root = this
+                root.metadata = {
+                  "pipeline": "mongodb-cdc",
+                  "timestamp": now(),
+                  "database": "${MONGODB_DATABASE}",
+                  "source": "mongodb"
+                }
+
+                # Set Kafka key for partitioning (use document _id)
+                let doc_key = this.documentKey._id.string().catch(
+                  this.after._id.string().catch(
+                    this.fullDocument._id.string().catch(uuid_v4())
+                  )
+                )
+                meta kafka_key = $doc_key
+
+    # Handle errors by routing to DLQ topic
+    - label: format_error_for_dlq
+      switch:
+        - check: "@cdc_error"
+          processors:
+            - mapping: |
+                root = {
+                  "error": meta("error_text"),
+                  "original_event": meta("origin_value"),
+                  "timestamp": now(),
+                  "pipeline": "mongodb-cdc",
+                  "source": "mongodb"
+                }
+                meta kafka_key = uuid_v4()
+
+# --- Output Configuration ---
+output:
+  switch:
+    cases:
+      # Valid CDC events go to main topic
+      - check: "@cdc_error == false"
+        output:
+          label: "main_topic"
+          redpanda:
+            seed_brokers: ["${REDPANDA_BROKERS}"]
+            topic: "${REDPANDA_CDC_TOPIC}"
+            key: "${!meta(\"kafka_key\")}"
+            max_in_flight: 10
+
+            # SASL authentication (if needed)
+            sasl:
+              - mechanism: "${REDPANDA_SASL_MECHANISM:SCRAM-SHA-256}"
+                username: "${REDPANDA_USERNAME}"
+                password: "${REDPANDA_PASSWORD}"
+
+            # Batching for performance
+            batching:
+              count: 100
+              period: "1s"
+              byte_size: 1048576  # 1MB
+
+      # Invalid events go to DLQ topic
+      - check: "@cdc_error == true"
+        output:
+          label: "dlq_topic"
+          redpanda:
+            seed_brokers: ["${REDPANDA_BROKERS}"]
+            topic: "${REDPANDA_CDC_TOPIC}_dlq"
+            key: "${!meta(\"kafka_key\")}"
+            max_in_flight: 10
+
+            # SASL authentication (if needed)
+            sasl:
+              - mechanism: "${REDPANDA_SASL_MECHANISM:SCRAM-SHA-256}"
+                username: "${REDPANDA_USERNAME}"
+                password: "${REDPANDA_PASSWORD}"
+
+# --- Cache Resources ---
+cache_resources:
+  # Cache for CDC checkpoint storage
+  - label: mongodb_checkpoint
+    memory:
+      compaction_interval: ''  # Never expire
